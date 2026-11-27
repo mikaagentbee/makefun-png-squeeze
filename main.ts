@@ -11,13 +11,18 @@
 //        colours most often next to each other in the picture),
 //      - grey (type 0) or grey+alpha (type 4) when every pixel is grey,
 //      - RGB (type 2) with a tRNS key, or RGBA (type 6), otherwise.
-//   4. For each form, pick every row's filter by the rule that fits the picture
-//      best: minimum-sum, fewest-distinct-pairs, or brute force (each of the five
-//      filters deflated after the 32 KiB written before it, the smallest kept).
-//   5. Deflate the winner's filtered stream with zlib at level 9 (both the
-//      default and the filtered strategy), and, unless the winner is an
-//      unfiltered stream, with an optimal-parse deflate of my own — and keep
-//      the smallest of the three.
+//   4. For each form, build every filter choice's stream in one pass over
+//      the rows (each row's five filters computed once), pick every row's
+//      filter by the rule that fits the picture best: minimum-sum,
+//      fewest-distinct-pairs, or brute force (each of the five filters
+//      deflated after the dictionary written before it, the smallest kept;
+//      palette streams use an 8 KiB dictionary, the rest 16 KiB).
+//   5. Screen the candidates cheaply at zlib level 6, re-deflate the best
+//      at level 9, and, unless the winner is an unfiltered stream, refine
+//      it with an optimal-parse deflate of my own — and keep the smallest.
+//      The optimal parse extends matches four bytes at a time, takes its
+//      same-column candidates from the rows above, and keeps its dynamic
+//      program in 32-bit integers, so a whole set fits the wall budget.
 //
 // Only the chunks IHDR, PLTE, tRNS, IDAT, IEND are written, bit depth 8, never
 // interlaced. No external program is run; everything here is computed in this
@@ -26,7 +31,7 @@
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { constants, deflateSync, inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 // ---------------------------------------------------------------------------
 // PNG container: CRC-32, chunk assembly, the decoder.
@@ -502,19 +507,24 @@ function pairsOf(row, seen, stamp) {
   return n;
 }
 
-const BRUTE_CONTEXT = 32768;
+const BRUTE_CONTEXT = 16384;
+const PALETTE_BRUTE_CONTEXT = 8192;
 const BRUTE_LEVEL = 4;
 
 /**
- * The filtered data of an image of `samples` (height rows of width x bpp
- * samples), each row behind its filter byte, by `choice`: a fixed filter type,
- * 'minsum' (least signed sum), 'pairs' (fewest distinct byte pairs), or
- * 'brute' (each filter deflated after the 32 KiB written before it, the
- * smallest kept). The lower type wins a tie.
+ * Every filtered stream a form's choices need, in one pass over the rows:
+ * each row's five filters are computed once, then the per-row rule of each
+ * choice picks which filtered row goes into that choice's stream: a fixed
+ * filter, the least signed sum ('minsum'), the fewest distinct byte pairs
+ * ('pairs'), or the smallest deflate after the dictionary already written
+ * ('brute'). The lower filter type wins a tie, as before.
  */
-function filtered(samples, width, height, bpp, choice) {
+function filteredAll(samples, width, height, bpp, choices, dictSize = BRUTE_CONTEXT) {
   const stride = width * bpp;
-  const raw = new Uint8Array(height * (stride + 1));
+  const needAll = choices.some((c) => c === 'minsum' || c === 'pairs' || c === 'brute');
+  const todo = needAll ? [0, 1, 2, 3, 4] : choices.filter((c) => typeof c === 'number');
+  const streams = new Map();
+  for (const c of choices) streams.set(c, new Uint8Array(height * (stride + 1)));
   const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
   const seen = new Uint32Array(65536);
   let stamp = 0;
@@ -522,41 +532,57 @@ function filtered(samples, width, height, bpp, choice) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
-    if (typeof choice === 'number') {
-      raw[at] = choice;
-      filterRow(choice, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
-      continue;
-    }
-    const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
-    let type = 0;
-    let best = Infinity;
-    let bestRow = null;
-    for (let t = 0; t < 5; t++) {
-      filterRow(t, cur, prev, bpp, trial[t]);
-      let cost;
-      if (choice === 'minsum') cost = signedSum(trial[t]);
-      else if (choice === 'pairs') cost = pairsOf(trial[t], seen, ++stamp);
-      else {
-        const row = new Uint8Array(stride + 1);
-        row[0] = t;
-        row.set(trial[t], 1);
-        cost = deflateSync(
-          row,
-          before.length === 0
-            ? { level: BRUTE_LEVEL, memLevel: 9 }
-            : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before },
-        ).length;
+    for (const t of todo) filterRow(t, cur, prev, bpp, trial[t]);
+    for (const choice of choices) {
+      const out = streams.get(choice);
+      let type;
+      if (typeof choice === 'number') {
+        type = choice;
+      } else if (choice === 'minsum') {
+        type = 0;
+        let best = Infinity;
+        for (let t = 0; t < 5; t++) {
+          const cost = signedSum(trial[t]);
+          if (cost < best) {
+            best = cost;
+            type = t;
+          }
+        }
+      } else if (choice === 'pairs') {
+        type = 0;
+        let best = Infinity;
+        for (let t = 0; t < 5; t++) {
+          const cost = pairsOf(trial[t], seen, ++stamp);
+          if (cost < best) {
+            best = cost;
+            type = t;
+          }
+        }
+      } else {
+        const before = out.subarray(Math.max(0, at - dictSize), at);
+        type = 0;
+        let best = Infinity;
+        for (let t = 0; t < 5; t++) {
+          const row = new Uint8Array(stride + 1);
+          row[0] = t;
+          row.set(trial[t], 1);
+          const cost = deflateSync(
+            row,
+            before.length === 0
+              ? { level: BRUTE_LEVEL, memLevel: 9 }
+              : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before },
+          ).length;
+          if (cost < best) {
+            best = cost;
+            type = t;
+          }
+        }
       }
-      if (cost < best) {
-        best = cost;
-        type = t;
-        bestRow = trial[t];
-      }
+      out[at] = type;
+      out.set(trial[type], at + 1);
     }
-    raw[at] = type;
-    raw.set(bestRow, at + 1);
   }
-  return raw;
+  return streams;
 }
 
 // ---------------------------------------------------------------------------
@@ -780,19 +806,28 @@ function optHash3(d, i) {
  * largest length is tried, since every length a code covers costs the same
  * bits.
  */
-function optimalParse(data, litLen, distLen, rowStride) {
+function optimalParse(data, litLen, distLen, rowStride, chainCap = OPT_MAX_CHAIN, useRowStride = true) {
   const n = data.length;
-  const dp = new Float64Array(n + 1);
-  dp.fill(Infinity);
+  const dp = new Int32Array(n + 1);
+  dp.fill(0x3fffffff);
   dp[0] = 0;
   const clen = new Uint16Array(n + 1);
   const cdist = new Uint16Array(n + 1);
   const head = new Int32Array(OPT_HASH_SIZE).fill(-1);
   const prev = new Int32Array(n);
-  const lenCost = new Float64Array(259);
+  const lenCost = new Uint8Array(259);
   for (let l = 3; l <= 258; l++) lenCost[l] = litLen[257 + LEN_CODE[l]] + LEN_EXT[l];
-  const distCost = new Float64Array(32769);
+  const distCost = new Uint8Array(32769);
   for (let d = 1; d <= 32768; d++) distCost[d] = distLen[DIST_CODE[d]] + DIST_EXT[d];
+  // Word view over a zero-padded copy, for 4-bytes-at-a-time match extension.
+  const padded = new Uint8Array((n + 3) & ~3);
+  padded.set(data);
+  const d32 = new Uint32Array(padded.buffer);
+  const u32at = (p) => {
+    const w = p >> 2;
+    const sh = (p & 3) << 3;
+    return sh === 0 ? d32[w] : ((d32[w] >>> sh) | (d32[w + 1] << (32 - sh))) >>> 0;
+  };
 
   for (let i = 0; i < n; i++) {
     const base = dp[i];
@@ -814,7 +849,7 @@ function optimalParse(data, litLen, distLen, rowStride) {
     let shortDist = 0;
     let cand = prev[i];
     let chain = 0;
-    let chainLimit = OPT_MAX_CHAIN;
+    let chainLimit = chainCap;
     while (cand >= limit && chain < chainLimit) {
       chain++;
       if (bestLen >= 3 && bestLen < maxPossible && data[cand + bestLen] !== data[i + bestLen]) {
@@ -822,6 +857,7 @@ function optimalParse(data, litLen, distLen, rowStride) {
         continue;
       }
       let l = 0;
+      while (l + 4 <= maxPossible && u32at(cand + l) === u32at(i + l)) l += 4;
       while (l < maxPossible && data[cand + l] === data[i + l]) l++;
       const dist = i - cand;
       if (l > bestLen) {
@@ -838,15 +874,19 @@ function optimalParse(data, litLen, distLen, rowStride) {
     }
     // The same column one and two rows above: a shallow chain often misses
     // these on smooth gradients, where the row above is the best match.
-    if (rowStride > 0) {
+    // Skipped only when the chain already found a maximal match, which the
+    // row above cannot beat.
+    if (useRowStride && rowStride > 0 && bestLen < maxPossible) {
       for (const d of [rowStride, rowStride * 2]) {
         if (
           i - d >= 0 &&
           data[i - d] === data[i] &&
           data[i - d + 1] === data[i + 1] &&
-          data[i - d + 2] === data[i + 2]
+          data[i - d + 2] === data[i + 2] &&
+          (bestLen < 3 || data[i - d + bestLen] === data[i + bestLen])
         ) {
           let l = 3;
+          while (l + 4 <= maxPossible && u32at(i - d + l) === u32at(i + l)) l += 4;
           while (l < maxPossible && data[i - d + l] === data[i + l]) l++;
           if (l > bestLen) {
             bestLen = l;
@@ -911,7 +951,10 @@ function optimalDeflate(data, rowStride, iterations = 2) {
   let clen;
   let cdist;
   for (let it = 0; it < iterations; it++) {
-    ({ clen, cdist } = optimalParse(data, litLen, distLen, rowStride));
+    // The first parse only seeds the code lengths for the second, so it runs
+    // with a short chain when a second full parse follows; a one-parse
+    // stream keeps the full chain.
+    ({ clen, cdist } = optimalParse(data, litLen, distLen, rowStride, it === 0 && iterations > 1 ? 32 : OPT_MAX_CHAIN, it > 0 || iterations === 1));
     const litFreq = new Uint32Array(286);
     const distFreq = new Uint32Array(30);
     let i = data.length;
@@ -1053,13 +1096,6 @@ function optimalDeflate(data, rowStride, iterations = 2) {
 const chunkBytes = (form) =>
   (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
 
-/** The zlib stream of filtered data at level 9, the smaller of two strategies. */
-function deflateBest(data) {
-  const a = deflateSync(data, { level: 9, memLevel: 9 });
-  const b = deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED });
-  return a.length <= b.length ? a : b;
-}
-
 /** The PNG of an image of `form` whose IDAT holds the zlib stream `idat`. */
 function pngOfForm(width, height, form, idat) {
   const chunks = [['IHDR', ihdrOf(width, height, form.colourType)]];
@@ -1073,30 +1109,43 @@ function pngOfForm(width, height, form, idat) {
 /**
  * The smallest PNG of an RGBA picture this program can write: every form and
  * filter choice is weighed by its real file size (IDAT plus its PLTE/tRNS
- * chunks) with zlib level 9; then the winner is refined — the filtered
- * strategy is tried, and my optimal-parse deflate is tried too: twice when a
- * filter was used, once on an unfiltered RGB stream (where the row-above
- * candidates are what make it competitive; an unfiltered RGBA stream gains
- * nothing from it) — and the smallest is kept.
+ * chunks), screened cheaply at zlib level 6 and re-weighed at level 9 for
+ * the best one; then the winner is refined with my optimal-parse deflate:
+ * twice when a filter was used, once on an unfiltered RGB stream (where the
+ * row-above candidates are what make it competitive; an unfiltered RGBA
+ * stream gains nothing from it) — and the smallest is kept.
  * Palette winners are left to zlib: their index stream is run-dominated and
  * the optimal parse does not beat it there.
  */
 function squeezePng(rgba, width, height) {
-  let best = null;
+  // Screen every (form, filter) candidate cheaply at zlib level 6, then
+  // re-deflate the best one at level 9: level 6 ranks these streams the same
+  // way level 9 does, at roughly a quarter of the cost. Any other candidate
+  // whose level-6 size already beats the best level-9 size is checked at
+  // level 9 too, so a mis-ranked winner cannot slip through.
+  const cands = [];
   for (const form of formsOf(rgba, width)) {
     const chunks = chunkBytes(form);
+    const streams = filteredAll(form.samples, width, height, form.bpp, form.filters, form.colourType === 3 ? PALETTE_BRUTE_CONTEXT : BRUTE_CONTEXT);
     for (const choice of form.filters) {
-      const data = filtered(form.samples, width, height, form.bpp, choice);
-      const zlib = deflateSync(data, { level: 9, memLevel: 9 });
-      const bytes = zlib.length + chunks;
-      if (best === null || bytes < best.bytes) {
-        best = { form, data, choice, zlib, bytes };
-      }
+      const data = streams.get(choice);
+      const l6 = deflateSync(data, { level: 6, memLevel: 9 });
+      cands.push({ form, data, choice, chunks, l6bytes: l6.length + chunks, zlib: null, bytes: Infinity });
     }
   }
-  const refined = deflateBest(best.data);
-  if (refined.length + chunkBytes(best.form) < best.bytes) {
-    best = { ...best, zlib: refined, bytes: refined.length + chunkBytes(best.form) };
+  cands.sort((a, b) => a.l6bytes - b.l6bytes);
+  const refine9 = (c) => {
+    const z = deflateSync(c.data, { level: 9, memLevel: 9 });
+    c.zlib = z;
+    c.bytes = z.length + c.chunks;
+  };
+  refine9(cands[0]);
+  let best = cands[0];
+  for (let k = 1; k < cands.length; k++) {
+    if (cands[k].l6bytes < best.bytes) {
+      refine9(cands[k]);
+      if (cands[k].bytes < best.bytes) best = cands[k];
+    }
   }
   if (best.choice !== 0 || best.form.bpp === 3) {
     // An unfiltered RGB stream still gains from the row-above candidates;
